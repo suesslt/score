@@ -174,8 +174,8 @@ struct QueueEngineTests {
         #expect(log.all.contains(.parked(stream: "contact", reason: "noPermission")))
     }
 
-    @Test("Parking stops the drain — nothing behind it is attempted")
-    func parkingStopsTheDrain() async throws {
+    @Test("Parking rests the stream — nothing behind it in that stream is attempted")
+    func parkingRestsTheStream() async throws {
         let store = InMemoryMessageStore()
         let clock = MutableClock(Self.epoch)
         let log = EventLog()
@@ -187,6 +187,93 @@ struct QueueEngineTests {
 
         #expect(await handler.seen.count == 1)
         #expect(await store.all().count == 5)
+    }
+
+    @Test("A parked stream does not hold up the others, however long its backlog")
+    func parkedStreamLeavesOthersAlone() async throws {
+        let store = InMemoryMessageStore()
+        let log = EventLog()
+        let parked = ScriptedHandler(stream: "event",
+                                     fallback: .success(.parked(reason: "noPermission")))
+        let open = ScriptedHandler(stream: "contact")
+        // More parked messages than one batch holds, all older than the
+        // contact message behind them.
+        for index in 0..<7 {
+            try await store.enqueue(message(subject: "e-\(index)", stream: "event"))
+        }
+        try await store.enqueue(message(subject: "c-1", stream: "contact", at: 10))
+        let engine = QueueEngine(store: store, handlers: [parked, open], policy: .standard,
+                                 batchSize: 3,
+                                 clock: { Self.epoch.addingTimeInterval(60) },
+                                 observe: { log.record($0) })
+
+        await engine.drain()
+
+        #expect(await parked.seen.count == 1)
+        #expect(await open.seen.map(\.subject) == ["c-1"])
+        let left = await store.all()
+        #expect(left.count == 7)
+        #expect(left.allSatisfy { $0.stream == "event" && $0.attempts == 0 })
+    }
+
+    /// A handler that enqueues a newer intent for its own subject while it
+    /// works — what a user edit during a slow delivery looks like.
+    private actor InterruptedHandler: MessageHandler {
+        nonisolated let stream = "contact"
+        private let store: InMemoryMessageStore
+        private let incoming: QueuedMessage
+        private let outcome: Result<HandlerOutcome, any Error>
+        private(set) var seen: [QueuedMessage] = []
+
+        init(store: InMemoryMessageStore, incoming: QueuedMessage,
+             outcome: Result<HandlerOutcome, any Error>) {
+            self.store = store
+            self.incoming = incoming
+            self.outcome = outcome
+        }
+
+        func handle(_ message: QueuedMessage) async throws -> HandlerOutcome {
+            seen.append(message)
+            guard seen.count == 1 else { return .done }
+            try await store.enqueue(incoming)
+            return try outcome.get()
+        }
+    }
+
+    @Test("An intent that arrives during delivery is not removed with the delivered one")
+    func newerIntentSurvivesDelivery() async throws {
+        let store = InMemoryMessageStore()
+        let log = EventLog()
+        try await store.enqueue(message(.update))
+        let handler = InterruptedHandler(store: store, incoming: message(.delete, at: 5),
+                                         outcome: .success(.done))
+        let engine = QueueEngine(store: store, handlers: [handler],
+                                 clock: { Self.epoch.addingTimeInterval(60) },
+                                 observe: { log.record($0) })
+
+        await engine.drain()
+
+        // Taken twice: once as the update, once as the delete that came in.
+        #expect(await handler.seen.map(\.kind) == [.update, .delete])
+        #expect(await store.all().isEmpty)
+        #expect(log.all.contains { if case .deferred = $0 { true } else { false } })
+    }
+
+    @Test("A failure note does not write the old kind over a newer intent")
+    func failureDoesNotOverwriteNewerIntent() async throws {
+        let store = InMemoryMessageStore()
+        let log = EventLog()
+        try await store.enqueue(message(.update))
+        let handler = InterruptedHandler(store: store, incoming: message(.delete, at: 5),
+                                         outcome: .failure(TestError(description: "offline")))
+        let engine = QueueEngine(store: store, handlers: [handler],
+                                 clock: { Self.epoch.addingTimeInterval(60) },
+                                 observe: { log.record($0) })
+
+        await engine.drain()
+
+        #expect(await handler.seen.map(\.kind) == [.update, .delete])
+        #expect(await store.all().isEmpty)
     }
 
     @Test("A discarded message is removed and its reason reported")

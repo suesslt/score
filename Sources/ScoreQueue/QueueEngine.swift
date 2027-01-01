@@ -73,13 +73,25 @@ public actor QueueEngine {
         // A message is touched at most once per drain. Without this a handler
         // that defers into the past would spin the loop forever.
         var seen: Set<UUID> = []
+        // A parked stream rests for this drain — and only that stream. One
+        // stream without permission must not hold up the others.
+        var parkedStreams: Set<String> = []
+
+        // Grows when a whole batch consists of messages this drain must not
+        // touch again (seen, or of a parked stream): the ones behind them
+        // would otherwise never be reached.
+        var limit = batchSize
 
         while true {
             let now = clock()
             let batch: [QueuedMessage]
             do {
-                batch = try await store.due(at: now, limit: batchSize)
-                    .filter { !seen.contains($0.id) }
+                let due = try await store.due(at: now, limit: limit)
+                batch = due.filter { !seen.contains($0.id) && !parkedStreams.contains($0.stream) }
+                if batch.isEmpty, due.count >= limit {
+                    limit *= 2
+                    continue
+                }
             } catch {
                 observe(.storeUnavailable(error: String(describing: error)))
                 return
@@ -87,15 +99,13 @@ public actor QueueEngine {
             guard !batch.isEmpty else { break }
             if delivered == 0 { observe(.drainStarted(due: batch.count)) }
 
-            for message in batch {
+            for message in batch where !parkedStreams.contains(message.stream) {
                 seen.insert(message.id)
                 let outcome = await deliver(message)
                 switch outcome {
                 case .delivered: delivered += 1
-                case .stop:
-                    observe(.drainFinished(delivered: delivered,
-                                           remaining: (try? await store.pendingCount()) ?? 0))
-                    return
+                case .parked:
+                    parkedStreams.insert(message.stream)
                 case .continued: break
                 }
             }
@@ -107,7 +117,7 @@ public actor QueueEngine {
         }
     }
 
-    private enum Step { case delivered, continued, stop }
+    private enum Step { case delivered, continued, parked }
 
     private func deliver(_ message: QueuedMessage) async -> Step {
         guard let handler = handlers[message.stream] else {
@@ -120,12 +130,16 @@ public actor QueueEngine {
         do {
             switch try await handler.handle(message) {
             case .done:
-                try await store.remove(id: message.id)
+                guard try await store.remove(ifUnchanged: message) else {
+                    return superseded(message)
+                }
                 observe(.delivered(id: message.id, stream: message.stream))
                 return .delivered
 
             case .discarded(let reason):
-                try await store.remove(id: message.id)
+                guard try await store.remove(ifUnchanged: message) else {
+                    return superseded(message)
+                }
                 observe(.discarded(id: message.id, stream: message.stream, reason: reason))
                 return .continued
 
@@ -133,18 +147,32 @@ public actor QueueEngine {
                 var deferredMessage = message
                 deferredMessage.nextAttemptAt = until
                 deferredMessage.updatedAt = clock()
-                try await store.update(deferredMessage)
+                guard try await store.update(deferredMessage, ifUnchanged: message) else {
+                    return superseded(message)
+                }
                 observe(.deferred(id: message.id, stream: message.stream, until: until))
                 return .continued
 
             case .parked(let reason):
                 observe(.parked(stream: message.stream, reason: reason))
-                return .stop
+                return .parked
             }
         } catch {
             await recordFailure(of: message, error: error)
             return .continued
         }
+    }
+
+    /// A newer intent was merged into the message while its handler ran (or
+    /// the message is gone: create + delete). What the handler did belongs to
+    /// the older state; the stored message is left exactly as it is and gets
+    /// its own pass.
+    private func superseded(_ message: QueuedMessage) -> Step {
+        // Reported as deferred-to-now: a new event case would break every
+        // host that switches over ``QueueEvent``.
+        observe(.deferred(id: message.id, stream: message.stream, until: clock()))
+        needsAnotherPass = true
+        return .continued
     }
 
     private func recordFailure(of message: QueuedMessage, error: any Error) async {
@@ -165,7 +193,11 @@ public actor QueueEngine {
             observe(.failed(id: message.id, stream: message.stream,
                             attempt: failing.attempts, error: text))
         }
-        try? await store.update(failing)
+        // Not over a newer intent: its `kind` and its fresh start win, and
+        // the failure of the older state is not held against it.
+        if (try? await store.update(failing, ifUnchanged: message)) == false {
+            needsAnotherPass = true
+        }
     }
 
     /// Comes to rest immediately, without using up the retries.
@@ -176,7 +208,7 @@ public actor QueueEngine {
         parked.updatedAt = clock()
         observe(.failed(id: message.id, stream: message.stream,
                         attempt: parked.attempts, error: error))
-        try? await store.update(parked)
+        _ = try? await store.update(parked, ifUnchanged: message)
     }
 
     // MARK: - The failure list (settings)

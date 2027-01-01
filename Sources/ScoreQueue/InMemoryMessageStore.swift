@@ -52,6 +52,21 @@ public actor InMemoryMessageStore: MessageStore {
         messages[id] = nil
     }
 
+    public func remove(ifUnchanged seen: QueuedMessage) async throws -> Bool {
+        guard let stored = messages[seen.id],
+              stored.updatedAt == seen.updatedAt, stored.kind == seen.kind else { return false }
+        messages[seen.id] = nil
+        return true
+    }
+
+    public func update(_ message: QueuedMessage,
+                       ifUnchanged seen: QueuedMessage) async throws -> Bool {
+        guard let stored = messages[seen.id],
+              stored.updatedAt == seen.updatedAt, stored.kind == seen.kind else { return false }
+        messages[message.id] = message
+        return true
+    }
+
     public func clearFailure(id: UUID, at now: Date) async throws {
         guard var message = messages[id] else { throw QueueError.notFound(id: id) }
         message.state = .pending

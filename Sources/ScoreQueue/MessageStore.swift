@@ -34,6 +34,35 @@ public protocol MessageStore: Sendable {
     /// Puts a failed message back into processing: `pending`, no attempts, due
     /// now. The named way back from the failure list.
     func clearFailure(id: UUID, at now: Date) async throws
+
+    /// Removes the message **only if nobody touched it** since it was read —
+    /// same `updatedAt`, same `kind` as `seen`. Returns whether it was removed.
+    ///
+    /// A handler runs outside every transaction. While it works, the host may
+    /// enqueue a newer intent for the same subject, and coalescence merges it
+    /// into this very row. Removing by id alone would then delete an intent
+    /// nobody has delivered.
+    func remove(ifUnchanged seen: QueuedMessage) async throws -> Bool
+
+    /// Writes `message` **only if the stored row is still the one that was
+    /// read** (`seen`). Returns whether it was written. Without the check a
+    /// failure note would write the old `kind` back over a newer intent.
+    func update(_ message: QueuedMessage, ifUnchanged seen: QueuedMessage) async throws -> Bool
+}
+
+extension MessageStore {
+    /// For stores written before the conditional forms existed: the old,
+    /// unconditional behaviour. Both stores of this package check.
+    public func remove(ifUnchanged seen: QueuedMessage) async throws -> Bool {
+        try await remove(id: seen.id)
+        return true
+    }
+
+    public func update(_ message: QueuedMessage,
+                       ifUnchanged seen: QueuedMessage) async throws -> Bool {
+        try await update(message)
+        return true
+    }
 }
 
 /// Errors the queue itself raises. Projects map them to their own

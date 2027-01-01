@@ -104,9 +104,9 @@ waits for a foreign write. Foundation only — no persistence, no logging, no UI
 | `MessageStore` | Storage port. **Must be able to run `enqueue` inside the caller's transaction** — a row change and the message about it are committed together, or not at all. |
 | `InMemoryMessageStore` | Configuration T — same coalescence, same ordering. |
 | `MessageHandler` | One per stream; delivers and returns a `HandlerOutcome`. Delivery must be idempotent. |
-| `HandlerOutcome` | `.done`, `.discarded(reason:)` (remote state is newer — the intent is dropped and named), `.deferred(until:)` (not ready — no failed attempt), `.parked(reason:)` (no permission — the whole drain stops, no failed attempt). |
+| `HandlerOutcome` | `.done`, `.discarded(reason:)` (remote state is newer — the intent is dropped and named), `.deferred(until:)` (not ready — no failed attempt), `.parked(reason:)` (no permission — **since v3.0.1** only that stream rests for the drain, the others continue; no failed attempt). |
 | `RetryPolicy` | `.standard` = 5 s / 30 s / 2 min. After the delays are used up the message comes to rest as `failed` and is only picked up again via `clearFailure`. |
-| `QueueEngine` | Actor: `drain()` (never throws), `failedMessages()`, `retry(id:)`, `discard(id:)`. Reports through a `QueueEvent` observer — the library logs nothing itself, because it cannot know a host's privacy rules. |
+| `QueueEngine` | Actor: `drain()` (never throws), `failedMessages()`, `retry(id:)`, `discard(id:)`. **Since v3.0.1** a handled message is removed or marked only if it is unchanged since it was read (`MessageStore.remove(ifUnchanged:)` / `update(_:ifUnchanged:)`): an intent that arrived during delivery survives and is delivered in another pass. Reports through a `QueueEvent` observer — the library logs nothing itself, because it cannot know a host's privacy rules. |
 
 ### Module: ScoreQueueGRDB (`Sources/ScoreQueueGRDB/`)
 

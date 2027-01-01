@@ -59,6 +59,35 @@ public struct GRDBMessageStore: MessageStore {
         }
     }
 
+    public func remove(ifUnchanged seen: QueuedMessage) async throws -> Bool {
+        let table = self.table
+        return try await access.write { db in
+            try db.execute(sql: """
+                DELETE FROM \(table) WHERE id = ? AND updatedAt = ? AND kind = ?
+                """, arguments: [seen.id.uuidString, seen.updatedAt, seen.kind.rawValue])
+            return db.changesCount > 0
+        }
+    }
+
+    public func update(_ message: QueuedMessage,
+                       ifUnchanged seen: QueuedMessage) async throws -> Bool {
+        let table = self.table
+        return try await access.write { db in
+            try db.execute(sql: """
+                UPDATE \(table)
+                   SET kind = ?, label = ?, attempts = ?, nextAttemptAt = ?,
+                       state = ?, lastError = ?, updatedAt = ?
+                 WHERE id = ? AND updatedAt = ? AND kind = ?
+                """, arguments: [
+                    message.kind.rawValue, message.label, message.attempts,
+                    message.nextAttemptAt, message.state.rawValue, message.lastError,
+                    message.updatedAt, message.id.uuidString,
+                    seen.updatedAt, seen.kind.rawValue,
+                ])
+            return db.changesCount > 0
+        }
+    }
+
     public func clearFailure(id: UUID, at now: Date) async throws {
         let table = self.table
         try await access.write { db in

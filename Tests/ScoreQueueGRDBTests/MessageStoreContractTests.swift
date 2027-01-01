@@ -184,6 +184,34 @@ struct MessageStoreContractTests {
         #expect(abs(merged.enqueuedAt.timeIntervalSince(Self.epoch)) < 0.001)
     }
 
+    @Test("Conditional remove and update leave a message alone that changed meanwhile",
+          arguments: Adapter.allCases)
+    func conditionalWritesCheckTheRow(_ adapter: Adapter) async throws {
+        let store = try makeStore(adapter).store
+        try await store.enqueue(message(.update, subject: "s-1"))
+        let far = Self.epoch.addingTimeInterval(3600)
+        let seen = try #require(try await store.due(at: far, limit: 10).first)
+
+        // A newer intent is merged into the same row.
+        try await store.enqueue(message(.delete, subject: "s-1", at: 5))
+
+        #expect(try await store.remove(ifUnchanged: seen) == false)
+        var note = seen
+        note.attempts = 1
+        #expect(try await store.update(note, ifUnchanged: seen) == false)
+        let stored = try #require(try await store.due(at: far, limit: 10).first)
+        #expect(stored.kind == .delete)
+        #expect(stored.attempts == 0)
+
+        // Unchanged since read: both go through.
+        var deferred = stored
+        deferred.nextAttemptAt = far
+        deferred.updatedAt = Self.epoch.addingTimeInterval(9)
+        #expect(try await store.update(deferred, ifUnchanged: stored))
+        #expect(try await store.remove(ifUnchanged: deferred))
+        #expect(try await store.due(at: far, limit: 10).isEmpty)
+    }
+
     @Test("update and clearFailure name an unknown message instead of doing nothing",
           arguments: Adapter.allCases)
     func unknownIdIsNamed(_ adapter: Adapter) async throws {
